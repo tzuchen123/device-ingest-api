@@ -1,0 +1,24 @@
+{
+  "name": "device-ingest-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch src/server.ts",
+    "start": "bun src/server.ts",
+    "migrate": "bun src/migrate-cli.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fastify/type-provider-typebox": "^6.3.1",
+    "ajv-formats": "^3.0.1",
+    "fastify": "^5.12.10",
+    "postgres": "^4.3.0",
+    "typebox": "^1.4.10"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
+  }
+}
