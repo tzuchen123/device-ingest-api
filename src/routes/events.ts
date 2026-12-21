@@ -2,6 +2,7 @@ import type { FastifyPluginAsyncTypebox } from "@fastify/type-provider-typebox";
 import Type from "typebox";
 import type postgres from "postgres";
 import type { Sql } from "../db.ts";
+import type { BatchWriter } from "../writer.ts";
 
 const DeviceParams = Type.Object({
   deviceId: Type.String({ pattern: "^[A-Za-z0-9_-]{1,64}$" }),
@@ -76,14 +77,20 @@ function decodeCursor(c: string): { ts: Date; id: string } | null {
   return { ts: new Date(ts), id };
 }
 
-export const eventRoutes = (sql: Sql): FastifyPluginAsyncTypebox => async (app) => {
+const Accepted = Type.Object({ status: Type.Literal("accepted"), eventId: Type.Union([Type.String(), Type.Null()]) });
+
+/**
+ * writer given → async mode: validate, enqueue, 202. No writer → sync mode (M1/M2 semantics: 201 with the
+ * stored row, 200 replay, 409 on eventId conflict). Async trades those per-request answers for availability.
+ */
+export const eventRoutes = (sql: Sql, writer?: BatchWriter): FastifyPluginAsyncTypebox => async (app) => {
   app.post(
     "/v1/devices/:deviceId/events",
     {
       schema: {
         params: DeviceParams,
         body: EventBody,
-        response: { 200: Event, 201: Event, 409: ErrorBody, 413: ErrorBody },
+        response: { 200: Event, 201: Event, 202: Accepted, 409: ErrorBody, 413: ErrorBody, 429: ErrorBody, 503: ErrorBody },
       },
     },
     async (req, reply) => {
@@ -92,6 +99,15 @@ export const eventRoutes = (sql: Sql): FastifyPluginAsyncTypebox => async (app) 
       const payload = req.body.payload ?? {};
       if (Buffer.byteLength(JSON.stringify(payload)) > MAX_PAYLOAD_BYTES) {
         return reply.code(413).send({ error: "payload too large", maxBytes: MAX_PAYLOAD_BYTES });
+      }
+
+      if (writer) {
+        if (writer.enqueue({ eventId, deviceId, type, ts, payload })) {
+          return reply.code(202).send({ status: "accepted", eventId });
+        }
+        if (writer.stats().draining) return reply.code(503).send({ error: "shutting down" });
+        // Queue full: tell the device to back off instead of letting latency and memory grow unbounded.
+        return reply.code(429).header("retry-after", "1").send({ error: "ingest queue full, retry later" });
       }
 
       // The unique index decides, not a SELECT-then-INSERT: two identical retries arriving at the

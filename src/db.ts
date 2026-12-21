@@ -4,9 +4,9 @@ import { join } from "node:path";
 
 export type Sql = postgres.Sql;
 
-export function connect(url: string): Sql {
+export function connect(url: string, max = 10): Sql {
   return postgres(url, {
-    max: 10,
+    max,
     idle_timeout: 30,
     connect_timeout: 5,
     onnotice: () => {},
