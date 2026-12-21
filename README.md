@@ -16,7 +16,7 @@ load-test number**.
 | | Milestone | Real-world failure it addresses | Status |
 |---|---|---|---|
 | M1 | Ingest + query API, validation, Postgres, health checks, graceful shutdown, CI | — | ✅ |
-| M2 | Idempotent writes: a retried event is stored once | devices on flaky networks resend after reconnecting | ⏳ |
+| M2 | Idempotent writes: a retried event is stored once | devices on flaky networks resend after reconnecting | ✅ |
 | M3 | Async write path: queue + batch insert, 429 on backpressure, drain on shutdown | a throttled datastore held DB connections and took unrelated APIs down | ⏳ |
 | M4 | Read cache with request coalescing | an unfiltered query blocking a single-threaded event loop | ⏳ |
 | M5 | k6 load test: sync vs async writes, cache on/off (p95) | — | ⏳ |
@@ -31,8 +31,10 @@ docker compose up --build
 ```bash
 curl -X POST localhost:3000/v1/devices/door-0042/events \
   -H 'content-type: application/json' \
-  -d '{"type":"door.opened","ts":"2026-01-15T12:00:05Z","payload":{"voltage":12.1}}'
+  -d '{"eventId":"evt-0001","type":"door.opened","ts":"2026-01-15T12:00:05Z","payload":{"voltage":12.1}}'
 ```
+
+Send it again: `200` with header `idempotent-replayed: true`, same event, no new row.
 
 ```bash
 curl 'localhost:3000/v1/devices/door-0042/events?limit=20'
@@ -42,7 +44,7 @@ curl 'localhost:3000/v1/devices/door-0042/events?limit=20'
 
 | Method | Path | |
 |---|---|---|
-| `POST` | `/v1/devices/:deviceId/events` | body `{ type, ts (ISO 8601), payload? (object ≤ 8 KB) }` → `201` event |
+| `POST` | `/v1/devices/:deviceId/events` | body `{ eventId?, type, ts (ISO 8601), payload? (object ≤ 8 KB) }` → `201` created · `200` replayed retry · `409` eventId reused with different content |
 | `GET` | `/v1/devices/:deviceId/events?limit=&before=` | newest first; `nextCursor` → pass as `before` for the next page |
 | `GET` | `/health/live` | process is up |
 | `GET` | `/health/ready` | process **and** DB are up (`503` otherwise) |
@@ -62,6 +64,22 @@ Errors: `400` invalid input (unknown fields are rejected, not silently dropped),
   starting together don't race.
 - **Unknown fields → 400.** Fastify strips them by default; a firmware sending a renamed field would then
   lose data silently.
+
+## Design notes (M2: idempotency)
+
+Devices resend when a response is lost (timeout, reconnect). Without protection every retry is a duplicate
+row — duplicated "door opened" events, double-counted metrics.
+
+- **The client names the event** (`eventId`, unique per device). The server can't tell a retry from a
+  genuinely repeated event on its own; only the sender knows.
+- **The unique index decides, not a check-then-insert.** `INSERT … ON CONFLICT DO NOTHING` on
+  `(device_id, event_id)`: two identical retries arriving in the same millisecond both try, exactly one wins.
+  A test fires 10 concurrent identical requests and asserts one row, one `201`, nine `200`.
+- **A retry gets the original response** (`200` + `idempotent-replayed: true`, same `id` and `receivedAt`),
+  so the client can treat "created" and "already created" the same way.
+- **Same id, different content → `409`**, not a silent overwrite or a second row. That's a client bug
+  (id reuse, clock reset) and should be loud. "Same" ignores JSON key order and timestamp notation.
+- **Optional and scoped per device**: M1 clients keep working; two devices may use the same counter-style ids.
 
 ## Development
 
